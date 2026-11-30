@@ -1,0 +1,13 @@
+
+.env
+.venv/
+__pycache__/
+*.pyc
+
+temp/
+audio_files/
+data/
+*.db
+*.sqlite3
+
+.DS_Store
