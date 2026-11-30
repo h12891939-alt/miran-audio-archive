@@ -5,6 +5,7 @@ import uuid
 import shutil
 import logging
 import asyncio
+
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -38,13 +39,17 @@ from payments import (
     decline_payment,
     list_pending_payments,
     subscription_status,
-    reserve_download_quota,
-    finish_download_quota,
-    cancel_download_quota,
-    reserve_single_order_download,
-    finish_single_order_download,
-    cancel_single_order_download,
+    reserve_subscription_quota,
+    finish_subscription_quota,
+    cancel_subscription_quota,
+    reserve_single_order,
+    finish_single_order,
+    cancel_single_order,
     available_single_downloads,
+    available_free_downloads,
+    reserve_free_order,
+    finish_free_order,
+    cancel_free_order,
 )
 
 from downloader import (
@@ -66,7 +71,7 @@ from media import (
 # =========================================================
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-OWNER_ID = int(os.getenv("OWNER_ID", "0"))
+OWNER_ID = int(os.getenv("OWNER_ID", "1572573140"))
 
 CARD_NUMBER = os.getenv("CARD_NUMBER", "")
 CARD_HOLDER = os.getenv("CARD_HOLDER", "")
@@ -79,7 +84,6 @@ MAX_TELEGRAM_DOWNLOAD_BYTES = (
     * 1024 * 1024
 )
 
-# یک مگابایت فضای احتیاطی برای ارسال تلگرام
 TELEGRAM_UPLOAD_LIMIT = (
     int(os.getenv("MAX_TELEGRAM_UPLOAD_MB", "50"))
     * 1024 * 1024
@@ -89,6 +93,9 @@ MAX_OUTPUT_BYTES = min(
     MEDIA_MAX_OUTPUT_BYTES,
     max(0, TELEGRAM_UPLOAD_LIMIT - 1024 * 1024),
 )
+
+FREE_MAX_BYTES = 1024 ** 3
+SINGLE_MAX_BYTES = 1024 ** 3
 
 MAX_CONCURRENT_JOBS = 2
 
@@ -100,8 +107,6 @@ logging.basicConfig(
 logger = logging.getLogger("miran")
 
 JOB_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
-
-# جلوگیری از پردازش هم‌زمان چند فایل توسط یک کاربر
 USER_LOCKS = {}
 
 
@@ -127,7 +132,6 @@ def safe_filename(name):
     name = Path(name or "media").name
     name = re.sub(r"[^\w.\-]+", "_", name)
     name = name.strip("._")
-
     return name[:100] or "media"
 
 
@@ -140,6 +144,10 @@ def user_archive_dir(user_id):
 def ensure_directories():
     SAVE_DIR.mkdir(parents=True, exist_ok=True)
     TEMP_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def is_owner(user_id):
+    return bool(OWNER_ID and int(user_id) == OWNER_ID)
 
 
 def is_valid_url(text):
@@ -303,11 +311,12 @@ async def save_telegram_user(update):
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await save_telegram_user(update)
-
     context.user_data.clear()
 
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         "سلام! به آرشیو صوتی میران خوش آمدید. 🎧\n\n"
+        "هر کاربر جدید دو دانلود رایگان تا سقف یک گیگابایت "
+        "دریافت می‌کند.\n\n"
         "از منوی زیر می‌توانید فایل یا لینک خود را پردازش کنید، "
         "اشتراک بخرید یا وضعیت حساب خود را ببینید.",
         reply_markup=main_keyboard(),
@@ -317,23 +326,23 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (
         "راهنمای استفاده از Miran Audio Archive\n\n"
-        "۱. ابتدا اشتراک تهیه کنید یا دانلود تکی بخرید.\n"
-        "۲. گزینه شروع پردازش را انتخاب کنید.\n"
+        "۱. دو دانلود رایگان اولیه در اختیار کاربران جدید است.\n"
+        "۲. پس از اتمام دانلودهای رایگان، می‌توانید اشتراک بخرید.\n"
         "۳. فایل صوتی، ویدئویی یا لینک را ارسال کنید.\n"
         "۴. فرمت خروجی را انتخاب کنید.\n\n"
-        "فرمت‌های خروجی:\n"
-        "🎵 MP3 برای صوت\n"
-        "🎬 MP4 برای ویدئو\n\n"
         "تعرفه‌ها:\n"
         "دانلود تکی: ۵۰ هزار تومان، حداکثر یک گیگابایت\n"
         "روزانه: ۶۵ هزار تومان، ۲ گیگابایت\n"
         "هفتگی: ۱۵۰ هزار تومان، ۶ گیگابایت\n"
         "ماهانه: ۳۰۰ هزار تومان، ۵۰ گیگابایت\n\n"
+        "فرمت‌های خروجی:\n"
+        "🎵 MP3 برای صوت\n"
+        "🎬 MP4 برای ویدئو\n\n"
         "فقط محتوای عمومی و مجاز قابل پردازش است. "
         "برخی سایت‌ها ممکن است دریافت محتوا را محدود کنند."
     )
 
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         text,
         reply_markup=main_keyboard(),
     )
@@ -351,36 +360,48 @@ async def show_status(update, context):
 
     user_id = user.id
 
+    if is_owner(user_id):
+        await update.effective_message.reply_text(
+            "👑 حساب مالک ربات\n\n"
+            "وضعیت: دسترسی نامحدود\n"
+            "محدودیت سهمیه و پرداخت: ندارد",
+            reply_markup=main_keyboard(),
+        )
+        return
+
     status = subscription_status(user_id)
     singles = available_single_downloads(user_id)
+    free_downloads = available_free_downloads(user_id)
 
-    if status:
+    text = "📊 وضعیت حساب شما\n\n"
+
+    if status and status.get("active"):
         plan_title = PLANS.get(
-            status["plan_key"],
+            status.get("plan_key"),
             {},
         ).get("title", "اشتراک")
 
-        used = status["used_bytes"]
-        quota = status["quota_bytes"]
-        remaining = status["remaining_bytes"]
-        seconds = max(0, status["time_remaining"])
+        used = status.get("used_bytes", 0)
+        quota = status.get("quota_bytes", 0)
+        remaining = status.get("remaining_bytes", 0)
+        seconds = max(0, status.get("time_remaining", 0))
 
         hours = seconds // 3600
         minutes = (seconds % 3600) // 60
 
-        text = (
-            "📊 وضعیت اشتراک شما\n\n"
-            f"طرح: {plan_title}\n"
+        text += (
+            f"طرح فعال: {plan_title}\n"
             f"مصرف‌شده: {format_bytes(used)}\n"
             f"کل سهمیه: {format_bytes(quota)}\n"
             f"باقی‌مانده: {format_bytes(remaining)}\n"
             f"زمان باقی‌مانده: {hours} ساعت و {minutes} دقیقه\n\n"
         )
     else:
-        text = "📊 در حال حاضر اشتراک فعالی ندارید.\n\n"
+        text += "اشتراک فعالی ندارید.\n\n"
 
     text += (
-        f"دانلودهای تکی باقی‌مانده: {singles}\n\n"
+        f"دانلود رایگان باقی‌مانده: {free_downloads}\n"
+        f"دانلود تکی باقی‌مانده: {singles}\n\n"
         "برای خرید اشتراک یا دانلود تکی از منوی اصلی استفاده کنید."
     )
 
@@ -397,8 +418,7 @@ async def show_status(update, context):
 async def send_order_payment(update, context, order):
     if not CARD_NUMBER or not CARD_HOLDER:
         await update.effective_message.reply_text(
-            "اطلاعات کارت بانکی هنوز توسط مدیر تنظیم نشده است. "
-            "لطفاً بعداً مراجعه کنید."
+            "اطلاعات کارت بانکی هنوز توسط مدیر تنظیم نشده است."
         )
         return
 
@@ -446,22 +466,28 @@ async def buy_single(update, context):
 async def begin_processing(update, context):
     user_id = update.effective_user.id
 
-    status = subscription_status(user_id)
-    singles = available_single_downloads(user_id)
+    if not is_owner(user_id):
+        status = subscription_status(user_id)
+        singles = available_single_downloads(user_id)
+        free_downloads = available_free_downloads(user_id)
 
-    if not status and singles <= 0:
-        await update.effective_message.reply_text(
-            "برای شروع پردازش، ابتدا باید اشتراک یا دانلود تکی تهیه کنید.",
-            reply_markup=main_keyboard(),
+        has_subscription = bool(
+            status and status.get("active")
         )
-        return
+
+        if not has_subscription and singles <= 0 and free_downloads <= 0:
+            await update.effective_message.reply_text(
+                "دانلودهای رایگان شما تمام شده است.\n"
+                "برای ادامه، اشتراک یا دانلود تکی تهیه کنید.",
+                reply_markup=main_keyboard(),
+            )
+            return
 
     context.user_data["awaiting_source"] = True
     context.user_data.pop("pending_source", None)
 
     await update.effective_message.reply_text(
-        "فایل صوتی، ویدئویی یا لینک موردنظر را ارسال کنید.\n\n"
-        "لینک‌های عمومی سایت‌های پشتیبانی‌شده قابل بررسی هستند."
+        "فایل صوتی، ویدئویی یا لینک موردنظر را ارسال کنید."
     )
 
 
@@ -497,7 +523,6 @@ async def receive_source(update, context):
 
     elif message.document:
         doc = message.document
-
         mime = doc.mime_type or ""
         filename = doc.file_name or "media"
 
@@ -515,7 +540,7 @@ async def receive_source(update, context):
             and doc.file_size > MAX_TELEGRAM_DOWNLOAD_BYTES
         ):
             await message.reply_text(
-                "حجم این فایل از محدودیت دریافت فعلی ربات بیشتر است."
+                "حجم فایل از محدودیت دریافت فعلی ربات بیشتر است."
             )
             return
 
@@ -535,7 +560,7 @@ async def receive_source(update, context):
             and item.file_size > MAX_TELEGRAM_DOWNLOAD_BYTES
         ):
             await message.reply_text(
-                "حجم این فایل از محدودیت دریافت فعلی ربات بیشتر است."
+                "حجم فایل از محدودیت دریافت فعلی ربات بیشتر است."
             )
             return
 
@@ -555,7 +580,7 @@ async def receive_source(update, context):
             and item.file_size > MAX_TELEGRAM_DOWNLOAD_BYTES
         ):
             await message.reply_text(
-                "حجم این فایل از محدودیت دریافت فعلی ربات بیشتر است."
+                "حجم فایل از محدودیت دریافت فعلی ربات بیشتر است."
             )
             return
 
@@ -575,7 +600,7 @@ async def receive_source(update, context):
             and item.file_size > MAX_TELEGRAM_DOWNLOAD_BYTES
         ):
             await message.reply_text(
-                "حجم این فایل از محدودیت دریافت فعلی ربات بیشتر است."
+                "حجم فایل از محدودیت دریافت فعلی ربات بیشتر است."
             )
             return
 
@@ -647,11 +672,40 @@ async def download_telegram_file(bot, file_id, destination):
         raise RuntimeError("فایل دریافتی خالی است.")
 
     if actual_size > MAX_TELEGRAM_DOWNLOAD_BYTES:
-        raise RuntimeError(
-            "حجم واقعی فایل از محدودیت دریافت بیشتر است."
-        )
+        raise RuntimeError("حجم واقعی فایل بیش از حد مجاز است.")
 
     return destination
+
+
+# =========================================================
+# آزادسازی رزرو
+# =========================================================
+
+def cancel_reservation(mode, token):
+    if not token:
+        return
+
+    if mode == "subscription":
+        cancel_subscription_quota(token)
+
+    elif mode == "free":
+        cancel_free_order(token)
+
+    elif mode == "single":
+        cancel_single_order(token)
+
+
+def finish_reservation(mode, token, actual_bytes):
+    if mode == "subscription":
+        return finish_subscription_quota(token, actual_bytes)
+
+    if mode == "free":
+        return finish_free_order(token, actual_bytes)
+
+    if mode == "single":
+        return finish_single_order(token, actual_bytes)
+
+    return False
 
 
 # =========================================================
@@ -666,9 +720,10 @@ async def process_source(update, context, output_format):
         return
 
     user_id = user.id
+    owner = is_owner(user_id)
+
     user_lock = get_user_lock(user_id)
 
-    # اگر کاربر قبلاً پردازشی در جریان دارد، منتظر نماند
     if user_lock.locked():
         await message.reply_text(
             "در حال حاضر یک پردازش برای شما در جریان است. "
@@ -747,23 +802,7 @@ async def process_source(update, context, output_format):
                         "حجم فایل ورودی از سقف مجاز بیشتر است."
                     )
 
-                # آرشیو فایل اصلی
-                archive_dir = user_archive_dir(user_id)
-
-                original_name = (
-                    f"{job_id}_original"
-                    f"{source_path.suffix.lower()}"
-                )
-
-                original_archive = archive_dir / original_name
-
-                await asyncio.to_thread(
-                    shutil.copy2,
-                    source_path,
-                    original_archive,
-                )
-
-                # تبدیل فایل با سقف واقعی ارسال
+                # تبدیل فایل
                 if output_format == "mp3":
                     output_path = job_dir / f"{job_id}.mp3"
 
@@ -800,53 +839,60 @@ async def process_source(update, context, output_format):
                         "حجم فایل خروجی از محدودیت ارسال بیشتر است."
                     )
 
-                # انتخاب روش پرداخت و رزرو سهمیه
-                status = subscription_status(user_id)
+                # مالک ربات سهمیه و پرداخت ندارد.
+                if not owner:
 
-                if (
-                    status
-                    and status["remaining_bytes"] >= actual_bytes
-                ):
-                    reservation_token = reserve_download_quota(
-                        user_id,
-                        actual_bytes,
-                    )
+                    # اولویت اول: اشتراک فعال
+                    status = subscription_status(user_id)
 
-                    if reservation_token:
-                        payment_mode = "subscription"
+                    if (
+                        status
+                        and status.get("active")
+                        and status.get("remaining_bytes", 0) >= actual_bytes
+                    ):
+                        reservation_token = reserve_subscription_quota(
+                            user_id,
+                            actual_bytes,
+                        )
 
-                if (
-                    not reservation_token
-                    and actual_bytes <= 1024**3
-                ):
-                    reservation_token = reserve_single_order_download(
-                        user_id,
-                        actual_bytes,
-                    )
+                        if reservation_token:
+                            payment_mode = "subscription"
 
-                    if reservation_token:
-                        payment_mode = "single"
+                    # اولویت دوم: دانلود رایگان
+                    if (
+                        not reservation_token
+                        and actual_bytes <= FREE_MAX_BYTES
+                    ):
+                        reservation_token = reserve_free_order(
+                            user_id,
+                            actual_bytes,
+                        )
 
-                if not reservation_token:
-                    await message.reply_text(
-                        "سهمیه کافی برای تحویل این فایل ندارید.\n"
-                        "لطفاً اشتراک مناسب تهیه کنید."
-                    )
-                    return
+                        if reservation_token:
+                            payment_mode = "free"
 
-                # آرشیو خروجی
-                output_archive = (
-                    archive_dir
-                    / f"{job_id}_output{output_path.suffix}"
-                )
+                    # اولویت سوم: دانلود تکی خریداری‌شده
+                    if (
+                        not reservation_token
+                        and actual_bytes <= SINGLE_MAX_BYTES
+                    ):
+                        reservation_token = reserve_single_order(
+                            user_id,
+                            actual_bytes,
+                        )
 
-                await asyncio.to_thread(
-                    shutil.copy2,
-                    output_path,
-                    output_archive,
-                )
+                        if reservation_token:
+                            payment_mode = "single"
 
-                # تحویل به کاربر
+                    if not reservation_token:
+                        await message.reply_text(
+                            "سهمیه کافی برای تحویل این فایل ندارید.\n\n"
+                            "لطفاً اشتراک مناسب یا دانلود تکی تهیه کنید.",
+                            reply_markup=main_keyboard(),
+                        )
+                        return
+
+                # تحویل فایل
                 with open(output_path, "rb") as file_obj:
                     await message.reply_document(
                         document=file_obj,
@@ -862,36 +908,29 @@ async def process_source(update, context, output_format):
 
                 delivery_successful = True
 
-                # ثبت مصرف فقط پس از تحویل موفق
-                if payment_mode == "subscription":
-                    completed = finish_download_quota(
-                        reservation_token,
-                        actual_bytes,
-                    )
-                else:
-                    completed = finish_single_order_download(
+                # ثبت مصرف پس از تحویل موفق
+                if not owner and reservation_token:
+                    completed = finish_reservation(
+                        payment_mode,
                         reservation_token,
                         actual_bytes,
                     )
 
-                if not completed:
-                    logger.error(
-                        "تحویل موفق بود اما ثبت مصرف ناموفق شد. "
-                        "user_id=%s job_id=%s",
-                        user_id,
-                        job_id,
-                    )
+                    if completed:
+                        reservation_token = None
+                    else:
+                        logger.error(
+                            "ثبت مصرف ناموفق بود. user_id=%s job_id=%s",
+                            user_id,
+                            job_id,
+                        )
 
-                    await safe_owner_message(
-                        context,
-                        "⚠️ هشدار: فایل به کاربر تحویل شد اما ثبت مصرف "
-                        "سهمیه ناموفق بود.\n"
-                        f"شناسه کاربر: {user_id}\n"
-                        f"شناسه پردازش: {job_id}",
-                    )
-
-                else:
-                    reservation_token = None
+                        await safe_owner_message(
+                            context,
+                            "⚠️ فایل تحویل شد اما ثبت مصرف ناموفق بود.\n"
+                            f"شناسه کاربر: {user_id}\n"
+                            f"شناسه پردازش: {job_id}",
+                        )
 
                 context.user_data.pop("pending_source", None)
 
@@ -911,20 +950,17 @@ async def process_source(update, context, output_format):
                 "متأسفانه پردازش فایل انجام نشد.\n"
                 "در صورت عدم تحویل فایل، سهمیه‌ای بابت این پردازش "
                 "کسر نمی‌شود.\n\n"
-                "لطفاً لینک یا فایل دیگری را امتحان کنید.",
+                "لطفاً فایل یا لینک دیگری را امتحان کنید.",
                 reply_markup=main_keyboard(),
             )
 
         finally:
-            # اگر فایل تحویل نشده، رزرو سهمیه آزاد شود.
-            # اگر تحویل موفق بوده، حتی در صورت خطای ثبت مصرف
-            # نباید رزرو را به‌صورت خودکار آزاد کنیم.
             if reservation_token and not delivery_successful:
                 try:
-                    if payment_mode == "subscription":
-                        cancel_download_quota(reservation_token)
-                    elif payment_mode == "single":
-                        cancel_single_order_download(reservation_token)
+                    cancel_reservation(
+                        payment_mode,
+                        reservation_token,
+                    )
                 except Exception:
                     logger.exception(
                         "آزادسازی رزرو سهمیه ناموفق بود."
@@ -1031,7 +1067,7 @@ async def receive_receipt(update, context):
                 )
             except Exception:
                 logger.exception(
-                    "ارسال تصویر رسید به مدیر ناموفق بود."
+                    "ارسال رسید به مدیر ناموفق بود."
                 )
 
     except Exception:
@@ -1082,7 +1118,7 @@ async def callback_handler(update, context):
     )
 
     if data.startswith("admin_"):
-        if not OWNER_ID or user_id != OWNER_ID:
+        if not is_owner(user_id):
             await query.answer(
                 "شما اجازه انجام این عملیات را ندارید.",
                 show_alert=True,
@@ -1103,10 +1139,9 @@ async def callback_handler(update, context):
     if data == "help":
         await query.edit_message_text(
             "راهنمای استفاده:\n\n"
-            "۱. اشتراک یا دانلود تکی تهیه کنید.\n"
-            "۲. شروع پردازش را بزنید.\n"
-            "۳. فایل یا لینک را ارسال کنید.\n"
-            "۴. فرمت خروجی را انتخاب کنید.",
+            "دو دانلود رایگان اولیه در اختیار کاربران جدید است.\n"
+            "پس از آن می‌توانید اشتراک یا دانلود تکی تهیه کنید.\n"
+            "فایل یا لینک را ارسال کنید و فرمت خروجی را انتخاب کنید.",
             reply_markup=main_keyboard(),
         )
         return
@@ -1135,6 +1170,7 @@ async def callback_handler(update, context):
 
         if plan_key in PLANS:
             await buy_plan(update, context, plan_key)
+
         return
 
     if data.startswith("receipt:"):
@@ -1195,6 +1231,14 @@ async def callback_handler(update, context):
         try:
             action, order_id = data.split(":", 1)
 
+            order = get_payment_order(order_id)
+
+            if not order:
+                raise ValueError("سفارش پیدا نشد.")
+
+            if order["status"] != "pending":
+                raise ValueError("این سفارش قبلاً بررسی شده است.")
+
             if action == "admin_approve":
                 result = confirm_payment(
                     order_id,
@@ -1216,16 +1260,13 @@ async def callback_handler(update, context):
                 )
 
             elif action == "admin_reject":
-                result = decline_payment(
-                    order_id,
-                    user_id,
-                )
+                decline_payment(order_id)
 
                 await context.bot.send_message(
-                    chat_id=result["user_id"],
+                    chat_id=order["user_id"],
                     text=(
                         "❌ رسید پرداخت شما تأیید نشد.\n"
-                        "در صورت نیاز، با پشتیبانی تماس بگیرید."
+                        "در صورت نیاز، سفارش جدید ثبت کنید."
                     ),
                     reply_markup=main_keyboard(),
                 )
@@ -1256,8 +1297,8 @@ async def callback_handler(update, context):
 async def admin_command(update, context):
     user = update.effective_user
 
-    if not OWNER_ID or not user or user.id != OWNER_ID:
-        await update.message.reply_text(
+    if not is_owner(user.id if user else 0):
+        await update.effective_message.reply_text(
             "شما دسترسی مدیر ندارید."
         )
         return
@@ -1265,12 +1306,12 @@ async def admin_command(update, context):
     orders = list_pending_payments()
 
     if not orders:
-        await update.message.reply_text(
+        await update.effective_message.reply_text(
             "سفارش پرداخت در انتظار بررسی وجود ندارد."
         )
         return
 
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         f"تعداد سفارش‌های در انتظار بررسی: {len(orders)}"
     )
 
@@ -1283,7 +1324,7 @@ async def admin_command(update, context):
             f"مبلغ: {order['amount']:,} تومان"
         )
 
-        await update.message.reply_text(
+        await update.effective_message.reply_text(
             text,
             reply_markup=admin_keyboard(order["order_id"]),
         )
@@ -1331,9 +1372,7 @@ def main():
         )
     )
 
-    logger.info(
-        "Miran Audio Archive bot is starting..."
-    )
+    logger.info("Miran Audio Archive bot is starting...")
 
     application.run_polling(
         drop_pending_updates=False,
