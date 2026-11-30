@@ -19,9 +19,9 @@ from database import (
 )
 
 
-# =====================================================
+# =========================================================
 # ایجاد سفارش
-# =====================================================
+# =========================================================
 
 def create_subscription_order(user_id: int, plan_key: str):
     if plan_key not in PLANS:
@@ -60,9 +60,9 @@ def create_single_order(user_id: int):
     }
 
 
-# =====================================================
-# رسید پرداخت
-# =====================================================
+# =========================================================
+# ثبت رسید پرداخت
+# =========================================================
 
 def submit_receipt(order_id: str, file_id: str):
     order = get_order(order_id)
@@ -86,9 +86,9 @@ def get_payment_order(order_id: str):
     return get_order(order_id)
 
 
-# =====================================================
-# تأیید و رد پرداخت
-# =====================================================
+# =========================================================
+# تأیید پرداخت توسط مدیر
+# =========================================================
 
 def confirm_payment(order_id: str, admin_id: int):
     order = get_order(order_id)
@@ -139,17 +139,17 @@ def list_pending_payments():
     return get_pending_orders()
 
 
-# =====================================================
+# =========================================================
 # وضعیت اشتراک
-# =====================================================
+# =========================================================
 
 def subscription_status(user_id: int):
     return get_subscription_status(user_id)
 
 
-# =====================================================
-# سهمیه اشتراک
-# =====================================================
+# =========================================================
+# سهمیه دانلود اشتراکی
+# =========================================================
 
 def reserve_download_quota(user_id: int, estimated_bytes: int):
     return reserve_subscription_quota(
@@ -158,7 +158,10 @@ def reserve_download_quota(user_id: int, estimated_bytes: int):
     )
 
 
-def finish_download_quota(token: str, actual_bytes: int = None):
+def finish_download_quota(
+    token: str,
+    actual_bytes: int = None,
+):
     return complete_subscription_reservation(
         token,
         actual_bytes,
@@ -169,9 +172,9 @@ def cancel_download_quota(token: str):
     return cancel_subscription_reservation(token)
 
 
-# =====================================================
+# =========================================================
 # دانلود تکی
-# =====================================================
+# =========================================================
 
 def reserve_single_order_download(
     user_id: int,
@@ -183,8 +186,14 @@ def reserve_single_order_download(
     )
 
 
-def finish_single_order_download(token: str):
-    return complete_single_download(token)
+def finish_single_order_download(
+    token: str,
+    actual_bytes: int,
+):
+    return complete_single_download(
+        token,
+        actual_bytes,
+    )
 
 
 def cancel_single_order_download(token: str):
