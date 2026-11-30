@@ -138,11 +138,9 @@ def convert_audio(
         f"{destination.stem}_{uuid.uuid4().hex}.tmp.mp3"
     )
 
-    # فضای احتیاطی برای سربار فایل MP3
     usable_bytes = int(max_bytes * 0.90)
     target_bitrate = int((usable_bytes * 8) / duration)
 
-    # بیت‌ریت‌های مجاز؛ از کیفیت بالاتر به پایین‌تر
     bitrates = [192, 160, 128, 96, 64]
 
     selected_bitrates = [
@@ -299,7 +297,6 @@ def compress_video(
     if duration <= 0:
         raise MediaError("مدت زمان ویدئو قابل تشخیص نیست.")
 
-    # فضای احتیاطی برای سربار MP4
     usable_bytes = int(max_bytes * 0.90)
     total_bitrate = int((usable_bytes * 8) / duration)
 
@@ -392,62 +389,6 @@ def compress_video(
                 actual_size = temp_output.stat().st_size
 
                 if 0 < actual_size <= max_bytes:
-                    # کنترل ساختار فایل خروجی پیش از نهایی‌سازی
-                    output_info = probe_media(str(temp_output))
-
-                    if not output_info.get("video"):
-                        raise MediaError("ویدئوی خروجی معتبر نیست.")
-
-                    if has_audio and not output_info.get("audio"):
-                        raise MediaError("صدای فایل خروجی حفظ نشده است.")
-
-                    os.replace(temp_output, destination)
-
-                    return {
-                        "filepath": str(destination),
-                        "size": destination.stat().st_size,
-                        "compressed": True,
-                        "quality_reduced": True,
-                        "format": "mp4",
-                        "video_bitrate": current_video_bitrate,
-                    }
-
-            finally:
-                temp_output.unlink(missing_ok=True)
-                _cleanup_passlog(passlog)
-
-        raise MediaError(
-            "حجم خروجی با کیفیت قابل قبول به سقف مجاز نرسید. "
-            "لطفاً ویدئوی کوتاه‌تر یا نسخه کم‌حجم‌تری ارسال کنید."
-        )
-
-    finally:
-        temp_output.unlink(missing_ok=True)
-        _cleanup_passlog(passlog)
-
-
-def convert_video(
-    input_path: str,
-    output_path: str,
-    max_bytes: int = MAX_OUTPUT_BYTES,
-) -> dict:
-    """تبدیل ویدئو به MP4 با کدک H.264 و AAC."""
-
-    return compress_video(
-        input_path=input_path,
-        output_path=output_path,
-        max_bytes=max_bytes,
-    )
-    run_command(first_pass)
-                run_command(second_pass)
-
-                if not temp_output.is_file():
-                    raise MediaError("فایل خروجی ساخته نشد.")
-
-                actual_size = temp_output.stat().st_size
-
-                if 0 < actual_size <= max_bytes:
-                    # کنترل ساختار فایل خروجی پیش از نهایی‌سازی
                     output_info = probe_media(str(temp_output))
 
                     if not output_info.get("video"):
