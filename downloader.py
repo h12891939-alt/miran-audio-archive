@@ -5,6 +5,7 @@ import uuid
 import socket
 import ipaddress
 import shutil
+import logging
 
 from pathlib import Path
 from urllib.parse import urlparse
@@ -33,6 +34,8 @@ ALLOWED_EXTENSIONS = {
     ".mp3", ".m4a", ".aac", ".wav", ".ogg",
     ".opus", ".flac", ".m4v", ".ts",
 }
+
+logger = logging.getLogger("miran.downloader")
 
 
 class DownloaderError(Exception):
@@ -73,11 +76,6 @@ def _check_public_ip(ip_text: str):
 
 
 def validate_url(url: str) -> str:
-    """
-    اعتبارسنجی اولیه URL و بررسی IPهای DNS.
-    این بررسی به‌تنهایی جایگزین محدودیت شبکه خروجی سرور نیست.
-    """
-
     if not isinstance(url, str):
         raise DownloaderError("لینک واردشده معتبر نیست.")
 
@@ -112,7 +110,7 @@ def validate_url(url: str) -> str:
 
     hostname = parsed.hostname.rstrip(".").lower()
 
-    if hostname in ("localhost",):
+    if hostname == "localhost":
         raise DownloaderError(
             "دسترسی به آدرس‌های محلی مجاز نیست."
         )
@@ -128,7 +126,7 @@ def validate_url(url: str) -> str:
         _check_public_ip(hostname)
 
     except ValueError:
-        # در صورت دامنه بودن، تمام IPهای DNS بررسی می‌شوند.
+        # بررسی تمام آدرس‌های DNS دامنه
         try:
             addresses = socket.getaddrinfo(
                 hostname,
@@ -165,18 +163,11 @@ def validate_url(url: str) -> str:
 # =========================================================
 
 def _find_final_file(job_dir: Path) -> Path:
-    """
-    انتخاب فایل رسانه‌ای نهایی و حذف فایل‌های جانبی از فهرست.
-    """
-
     candidates = []
 
     for path in job_dir.iterdir():
 
-        if not path.is_file():
-            continue
-
-        if path.is_symlink():
+        if not path.is_file() or path.is_symlink():
             continue
 
         if path.name.startswith("."):
@@ -190,18 +181,18 @@ def _find_final_file(job_dir: Path) -> Path:
         except OSError:
             continue
 
-        if size <= 0:
-            continue
-
-        candidates.append((size, path))
+        if size > 0:
+            candidates.append((size, path))
 
     if not candidates:
         raise DownloaderError(
             "فایل رسانه‌ای نهایی پیدا نشد."
         )
 
-    # در صورت وجود چند فایل رسانه‌ای، بزرگ‌ترین فایل انتخاب می‌شود.
-    candidates.sort(key=lambda item: item[0], reverse=True)
+    candidates.sort(
+        key=lambda item: item[0],
+        reverse=True,
+    )
 
     return candidates[0][1]
 
@@ -215,11 +206,6 @@ def download_media(
     output_dir: str,
     max_bytes: int = MAX_SOURCE_BYTES,
 ) -> dict:
-    """
-    دریافت محتوای عمومی از سایت‌های پشتیبانی‌شده توسط yt-dlp.
-
-    فایل در پوشه موقت اختصاصی ذخیره می‌شود.
-    """
 
     url = validate_url(url)
 
@@ -228,15 +214,13 @@ def download_media(
             "محدودیت حجم فایل معتبر نیست."
         )
 
-    if max_bytes > MAX_SOURCE_BYTES:
-        max_bytes = MAX_SOURCE_BYTES
+    max_bytes = min(max_bytes, MAX_SOURCE_BYTES)
 
     output_path = Path(output_dir).resolve()
     output_path.mkdir(parents=True, exist_ok=True)
 
     job_id = uuid.uuid4().hex
     job_dir = output_path / job_id
-
     job_dir.mkdir(parents=True, exist_ok=False)
 
     output_template = str(
@@ -293,7 +277,7 @@ def download_media(
         "cookiefile": None,
         "cookiesfrombrowser": None,
 
-        "protocols": [
+        "allowed_protocols": [
             "http",
             "https",
             "http_dash_segments",
@@ -348,14 +332,9 @@ def download_media(
 
         message = str(error).lower()
 
-        logger_message = (
-            f"yt-dlp download failed: {type(error).__name__}: {error}"
-        )
-
-        # جزئیات فنی فقط برای گزارش سرور هستند.
-        import logging
-        logging.getLogger("miran.downloader").error(
-            logger_message
+        logger.exception(
+            "yt-dlp download failed: %s",
+            type(error).__name__,
         )
 
         if "unsupported url" in message:
@@ -376,6 +355,7 @@ def download_media(
             "max-filesize" in message
             or "file is larger" in message
             or "maximum filesize" in message
+            or "حجم فایل" in message
         ):
             raise DownloaderError(
                 "حجم فایل از سقف مجاز دریافت بیشتر است."
@@ -383,11 +363,13 @@ def download_media(
 
         if "timed out" in message or "timeout" in message:
             raise DownloaderError(
-                "زمان دریافت فایل به پایان رسید. لطفاً دوباره تلاش کنید."
+                "زمان دریافت فایل به پایان رسید. "
+                "لطفاً دوباره تلاش کنید."
             )
 
         raise DownloaderError(
-            "دریافت فایل ناموفق بود. لطفاً بعداً دوباره تلاش کنید."
+            "دریافت فایل ناموفق بود. "
+            "لطفاً بعداً دوباره تلاش کنید."
         )
 
 
@@ -396,11 +378,6 @@ def download_media(
 # =========================================================
 
 def cleanup_download(result: dict) -> None:
-    """
-    حذف پوشه موقت دانلود.
-    فقط پوشه‌ای حذف می‌شود که داخل TEMP_DIR باشد.
-    """
-
     if not isinstance(result, dict):
         return
 
@@ -420,8 +397,6 @@ def cleanup_download(result: dict) -> None:
             shutil.rmtree(path, ignore_errors=True)
 
     except Exception:
-        import logging
-        logging.getLogger("miran.downloader").exception(
+        logger.exception(
             "پاکسازی پوشه دانلود ناموفق بود."
         )
-        
