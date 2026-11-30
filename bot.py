@@ -1,28 +1,45 @@
 
 import os
-import asyncio
 import logging
-import mimetypes
-from pathlib import Path
-from uuid import uuid4
 
-from telegram import Update
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+)
 from telegram.ext import (
     Application,
     CommandHandler,
+    CallbackQueryHandler,
     MessageHandler,
     ContextTypes,
     filters,
 )
 
-# -------------------------
-# Settings
-# -------------------------
+from database import (
+    init_db,
+    PLANS,
+    get_subscription_status,
+)
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
+from payments import (
+    create_subscription_order,
+    create_single_order,
+    submit_receipt,
+    confirm_payment,
+    decline_payment,
+)
 
-SAVE_DIR = Path(os.getenv("SAVE_DIR", "audio_files"))
-SAVE_DIR.mkdir(parents=True, exist_ok=True)
+
+# -----------------------------
+# تنظیمات
+# -----------------------------
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+OWNER_ID = int(os.getenv("OWNER_ID", "0"))
+
+CARD_NUMBER = os.getenv("CARD_NUMBER", "")
+CARD_HOLDER = os.getenv("CARD_HOLDER", "")
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -31,266 +48,439 @@ logging.basicConfig(
 
 logger = logging.getLogger(__name__)
 
-AUDIO_EXTENSIONS = {
-    ".mp3", ".m4a", ".aac", ".wav", ".ogg", ".oga",
-    ".opus", ".flac", ".wma", ".aiff", ".aif",
-    ".amr", ".3gp", ".weba", ".mpga", ".mid", ".midi"
-}
 
-VIDEO_EXTENSIONS = {
-    ".mp4", ".mov", ".mkv", ".avi", ".webm",
-    ".m4v", ".3gp", ".mpeg", ".mpg", ".ts",
-    ".wmv", ".flv", ".ogv"
-}
+# -----------------------------
+# ابزارهای عمومی
+# -----------------------------
+
+def main_menu():
+    keyboard = [
+        [
+            InlineKeyboardButton("🎵 دانلود تکی", callback_data="single"),
+        ],
+        [
+            InlineKeyboardButton("📅 اشتراک روزانه", callback_data="plan:daily"),
+            InlineKeyboardButton("📆 اشتراک هفتگی", callback_data="plan:weekly"),
+        ],
+        [
+            InlineKeyboardButton("🗓 اشتراک ماهانه", callback_data="plan:monthly"),
+        ],
+        [
+            InlineKeyboardButton("📊 وضعیت اشتراک", callback_data="status"),
+        ],
+        [
+            InlineKeyboardButton("ℹ️ راهنما", callback_data="help"),
+        ],
+    ]
+
+    return InlineKeyboardMarkup(keyboard)
 
 
-# -------------------------
-# Start command
-# -------------------------
+def payment_keyboard(order_id):
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                "📤 ارسال رسید پرداخت",
+                callback_data=f"receipt:{order_id}",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "🏠 بازگشت به منوی اصلی",
+                callback_data="home",
+            )
+        ],
+    ])
+
+
+def admin_keyboard(order_id):
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                "✅ تأیید پرداخت",
+                callback_data=f"admin:approve:{order_id}",
+            ),
+            InlineKeyboardButton(
+                "❌ رد پرداخت",
+                callback_data=f"admin:reject:{order_id}",
+            ),
+        ]
+    ])
+
+
+def format_amount(amount):
+    return f"{int(amount):,} تومان"
+
+
+async def show_payment_details(
+    update,
+    context,
+    order,
+):
+    user = update.effective_user
+
+    context.user_data["pending_order_id"] = order["order_id"]
+
+    text = (
+        "💳 <b>اطلاعات پرداخت</b>\n\n"
+        f"شماره سفارش: <code>{order['order_id']}</code>\n"
+        f"نوع سفارش: {order['title']}\n"
+        f"مبلغ قابل پرداخت: <b>{format_amount(order['amount'])}</b>\n\n"
+        f"شماره کارت:\n<code>{CARD_NUMBER}</code>\n\n"
+        f"به نام:\n<b>{CARD_HOLDER}</b>\n\n"
+        "پس از پرداخت، تصویر یا فایل رسید را از طریق دکمه زیر ارسال کنید."
+    )
+
+    await update.effective_message.reply_text(
+        text,
+        parse_mode="HTML",
+        reply_markup=payment_keyboard(order["order_id"]),
+    )
+
+
+# -----------------------------
+# شروع ربات
+# -----------------------------
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+
+    welcome = (
+        f"سلام {user.first_name} عزیز 🌹\n\n"
+        "به آرشیو صوتی میران خوش آمدید.\n\n"
+        "از منوی زیر سرویس موردنظر خود را انتخاب کنید."
+    )
+
     await update.message.reply_text(
-        "سلام! به آرشیو صوتی و تصویری میران خوش آمدید. 🎧\n\n"
-        "فایل صوتی یا ویدیویی خود را با هر فرمت ارسال کنید.\n\n"
-        "فایل صوتی به MP3 و فایل ویدیویی به MP4 تبدیل می‌شود "
-        "و به صورت فایل قابل دانلود برایتان ارسال خواهد شد.\n\n"
-        "دیگر نیازی به دستور جداگانه نیست."
+        welcome,
+        reply_markup=main_menu(),
     )
 
 
-# -------------------------
-# Identify incoming media
-# -------------------------
+# -----------------------------
+# راهنما
+# -----------------------------
 
-def identify_media(message):
-    if message.voice:
-        return message.voice, "audio", "voice.ogg"
-
-    if message.audio:
-        return (
-            message.audio,
-            "audio",
-            message.audio.file_name or "audio"
-        )
-
-    if message.video:
-        return (
-            message.video,
-            "video",
-            message.video.file_name or "video.mp4"
-        )
-
-    if message.video_note:
-        return message.video_note, "video", "video_note.mp4"
-
-    if message.animation:
-        return message.animation, "video", "animation.mp4"
-
-    if message.document:
-        media = message.document
-        filename = media.file_name or "file"
-        extension = Path(filename).suffix.lower()
-        mime = (media.mime_type or "").lower()
-
-        if mime.startswith("audio/") or extension in AUDIO_EXTENSIONS:
-            return media, "audio", filename
-
-        if mime.startswith("video/") or extension in VIDEO_EXTENSIONS:
-            return media, "video", filename
-
-    return None, None, None
-
-
-# -------------------------
-# Convert using FFmpeg
-# -------------------------
-
-async def convert_file(input_path, output_path, media_type):
-
-    if media_type == "audio":
-        command = [
-            "ffmpeg",
-            "-y",
-            "-i", str(input_path),
-            "-vn",
-            "-map", "0:a:0",
-            "-c:a", "libmp3lame",
-            "-b:a", "192k",
-            "-id3v2_version", "3",
-            str(output_path),
-        ]
-
-    else:
-        command = [
-            "ffmpeg",
-            "-y",
-            "-i", str(input_path),
-            "-map", "0:v:0",
-            "-map", "0:a?",
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "23",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac",
-            "-b:a", "128k",
-            "-movflags", "+faststart",
-            "-sn",
-            str(output_path),
-        ]
-
-    process = await asyncio.create_subprocess_exec(
-        *command,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = (
+        "📚 <b>راهنمای استفاده از ربات</b>\n\n"
+        "۱. ابتدا سرویس موردنظر خود را انتخاب کنید.\n"
+        "۲. مبلغ سفارش را به شماره کارت اعلام‌شده واریز کنید.\n"
+        "۳. رسید پرداخت را ارسال کنید.\n"
+        "۴. پس از بررسی و تأیید مدیر، سفارش شما فعال می‌شود.\n\n"
+        "⚠️ قابلیت دریافت لینک و تبدیل فایل در مرحله تکمیل فنی ربات قرار دارد."
     )
 
-    _, stderr = await process.communicate()
-
-    if process.returncode != 0:
-        logger.error(
-            "FFmpeg conversion error: %s",
-            stderr.decode(errors="replace")[-4000:]
-        )
-        raise RuntimeError("File conversion failed")
-
-    if not output_path.exists() or output_path.stat().st_size == 0:
-        raise RuntimeError("Output file was not created")
+    await update.message.reply_text(
+        text,
+        parse_mode="HTML",
+        reply_markup=main_menu(),
+    )
 
 
-# -------------------------
-# Receive and convert files
-# -------------------------
+# -----------------------------
+# مدیریت دکمه‌ها
+# -----------------------------
 
-async def receive_file(
+async def button_handler(
     update: Update,
-    context: ContextTypes.DEFAULT_TYPE
+    context: ContextTypes.DEFAULT_TYPE,
 ):
-    message = update.message
+    query = update.callback_query
+    await query.answer()
 
-    if not message:
-        return
+    user_id = query.from_user.id
+    data = query.data
 
-    media, media_type, original_name = identify_media(message)
-
-    if not media:
-        await message.reply_text(
-            "لطفاً یک فایل صوتی یا ویدیویی ارسال کن."
+    if data == "home":
+        await query.message.reply_text(
+            "منوی اصلی:",
+            reply_markup=main_menu(),
         )
         return
 
-    file_id = uuid4().hex
+    if data == "help":
+        await query.message.reply_text(
+            "برای خرید، ابتدا یکی از سرویس‌ها را انتخاب کنید.\n"
+            "سپس پرداخت و ارسال رسید را انجام دهید."
+        )
+        return
 
-    original_extension = Path(original_name).suffix.lower() or ".dat"
+    # سفارش دانلود تکی
+    if data == "single":
+        try:
+            order = create_single_order(user_id)
 
-    input_path = SAVE_DIR / f"{file_id}_original{original_extension}"
+            await show_payment_details(
+                update,
+                context,
+                order,
+            )
 
-    output_extension = ".mp3" if media_type == "audio" else ".mp4"
-    output_path = SAVE_DIR / f"{file_id}{output_extension}"
+        except Exception:
+            logger.exception("Single order error")
+            await query.message.reply_text(
+                "در ایجاد سفارش مشکلی پیش آمد. لطفاً دوباره تلاش کنید."
+            )
 
-    status = await message.reply_text(
-        "فایل دریافت شد. در حال دانلود و تبدیل... ⏳"
-    )
+        return
+
+    # سفارش اشتراک
+    if data.startswith("plan:"):
+        plan_key = data.split(":", 1)[1]
+
+        if plan_key not in PLANS:
+            await query.message.reply_text("طرح انتخاب‌شده معتبر نیست.")
+            return
+
+        try:
+            order = create_subscription_order(
+                user_id,
+                plan_key,
+            )
+
+            await show_payment_details(
+                update,
+                context,
+                order,
+            )
+
+        except Exception:
+            logger.exception("Subscription order error")
+            await query.message.reply_text(
+                "در ایجاد سفارش مشکلی پیش آمد. لطفاً دوباره تلاش کنید."
+            )
+
+        return
+
+    # وضعیت اشتراک
+    if data == "status":
+        try:
+            status = get_subscription_status(user_id)
+
+            if not status:
+                text = (
+                    "شما در حال حاضر اشتراک فعالی ندارید.\n"
+                    "برای خرید اشتراک از منوی اصلی استفاده کنید."
+                )
+            else:
+                text = (
+                    "📊 <b>وضعیت اشتراک شما</b>\n\n"
+                    f"<code>{status}</code>"
+                )
+
+            await query.message.reply_text(
+                text,
+                parse_mode="HTML",
+            )
+
+        except Exception:
+            logger.exception("Subscription status error")
+            await query.message.reply_text(
+                "امکان دریافت وضعیت اشتراک وجود ندارد."
+            )
+
+        return
+
+    # درخواست ارسال رسید
+    if data.startswith("receipt:"):
+        order_id = int(data.split(":")[1])
+
+        context.user_data["pending_order_id"] = order_id
+
+        await query.message.reply_text(
+            "📤 لطفاً تصویر یا فایل رسید پرداخت همین سفارش را ارسال کنید."
+        )
+
+        return
+
+    # تأیید پرداخت توسط مدیر
+    if data.startswith("admin:approve:"):
+        if user_id != OWNER_ID or OWNER_ID == 0:
+            await query.message.reply_text("شما اجازه دسترسی ندارید.")
+            return
+
+        order_id = int(data.split(":")[2])
+
+        try:
+            result = confirm_payment(order_id, user_id)
+
+            await query.message.reply_text(
+                f"✅ سفارش {order_id} تأیید شد."
+            )
+
+            try:
+                await context.bot.send_message(
+                    chat_id=result["user_id"],
+                    text=(
+                        "✅ پرداخت شما تأیید شد.\n\n"
+                        f"شماره سفارش: {order_id}\n"
+                        "درخواست شما برای فعال‌سازی ثبت شد."
+                    ),
+                )
+            except Exception:
+                logger.exception("User notification failed")
+
+        except Exception as error:
+            await query.message.reply_text(
+                f"خطا در تأیید سفارش: {error}"
+            )
+
+        return
+
+    # رد پرداخت توسط مدیر
+    if data.startswith("admin:reject:"):
+        if user_id != OWNER_ID or OWNER_ID == 0:
+            await query.message.reply_text("شما اجازه دسترسی ندارید.")
+            return
+
+        order_id = int(data.split(":")[2])
+
+        try:
+            result = decline_payment(order_id, user_id)
+
+            await query.message.reply_text(
+                f"❌ سفارش {order_id} رد شد."
+            )
+
+            try:
+                await context.bot.send_message(
+                    chat_id=result["user_id"],
+                    text=(
+                        "❌ رسید پرداخت شما تأیید نشد.\n\n"
+                        "در صورت اشتباه، لطفاً با پشتیبانی تماس بگیرید."
+                    ),
+                )
+            except Exception:
+                logger.exception("User notification failed")
+
+        except Exception as error:
+            await query.message.reply_text(
+                f"خطا در رد سفارش: {error}"
+            )
+
+        return
+
+
+# -----------------------------
+# دریافت رسید پرداخت
+# -----------------------------
+
+async def receipt_handler(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+):
+    user = update.effective_user
+    order_id = context.user_data.get("pending_order_id")
+
+    if not order_id:
+        await update.message.reply_text(
+            "ابتدا یک سفارش ایجاد کنید و سپس رسید پرداخت را بفرستید."
+        )
+        return
+
+    file_id = None
+
+    if update.message.photo:
+        file_id = update.message.photo[-1].file_id
+
+    elif update.message.document:
+        file_id = update.message.document.file_id
+
+    if not file_id:
+        await update.message.reply_text(
+            "لطفاً تصویر یا فایل رسید را ارسال کنید."
+        )
+        return
 
     try:
-        telegram_file = await context.bot.get_file(media.file_id)
+        submit_receipt(order_id, file_id)
 
-        await telegram_file.download_to_drive(
-            custom_path=str(input_path)
+        await update.message.reply_text(
+            "✅ رسید شما دریافت شد.\n"
+            "پس از بررسی مدیر، نتیجه برای شما ارسال می‌شود."
         )
 
-        await status.edit_text(
-            "دانلود انجام شد. در حال تبدیل فایل... ⚙️"
-        )
-
-        await convert_file(
-            input_path,
-            output_path,
-            media_type
-        )
-
-        await status.edit_text(
-            "تبدیل با موفقیت انجام شد. در حال ارسال فایل... 📤"
-        )
-
-        if media_type == "audio":
-            output_name = Path(original_name).stem + ".mp3"
+        if OWNER_ID != 0:
             caption = (
-                "فایل صوتی شما آماده دانلود است. 🎵\n"
-                "فرمت: MP3"
+                "🔔 <b>رسید پرداخت جدید</b>\n\n"
+                f"شماره سفارش: <code>{order_id}</code>\n"
+                f"شناسه کاربر: <code>{user.id}</code>\n"
+                f"نام کاربر: {user.first_name}\n"
+                f"نام کاربری: @{user.username or 'ندارد'}"
             )
+
+            keyboard = admin_keyboard(order_id)
+
+            if update.message.photo:
+                await context.bot.send_photo(
+                    chat_id=OWNER_ID,
+                    photo=file_id,
+                    caption=caption,
+                    parse_mode="HTML",
+                    reply_markup=keyboard,
+                )
+            else:
+                await context.bot.send_document(
+                    chat_id=OWNER_ID,
+                    document=file_id,
+                    caption=caption,
+                    parse_mode="HTML",
+                    reply_markup=keyboard,
+                )
+
         else:
-            output_name = Path(original_name).stem + ".mp4"
-            caption = (
-                "فایل ویدیویی شما آماده دانلود است. 🎬\n"
-                "فرمت: MP4"
+            logger.warning(
+                "OWNER_ID is not configured. Admin notification skipped."
             )
 
-        # Send as DOCUMENT, not as audio/video player
-        with open(output_path, "rb") as output_file:
-            await message.reply_document(
-                document=output_file,
-                filename=output_name,
-                caption=caption
-            )
-
-        await status.edit_text(
-            "فایل با موفقیت تبدیل و ارسال شد. ✅\n"
-            "می‌توانی آن را دانلود و در گوشی ذخیره کنی."
-        )
+        context.user_data.pop("pending_order_id", None)
 
     except Exception:
-        logger.exception("Error processing file")
+        logger.exception("Receipt processing error")
 
-        await status.edit_text(
-            "متأسفانه در دانلود یا تبدیل فایل مشکلی پیش آمد. ❌\n"
-            "لطفاً فایل دیگری امتحان کن."
+        await update.message.reply_text(
+            "در ثبت رسید مشکلی پیش آمد. لطفاً با پشتیبانی تماس بگیرید."
         )
 
 
-# -------------------------
-# Error handler
-# -------------------------
-
-async def error_handler(update, context):
-    logger.error(
-        "Bot error:",
-        exc_info=context.error
-    )
-
-
-# -------------------------
-# Main
-# -------------------------
+# -----------------------------
+# اجرای ربات
+# -----------------------------
 
 def main():
-
     if not BOT_TOKEN:
-        raise RuntimeError("BOT_TOKEN is missing")
+        raise RuntimeError("BOT_TOKEN در تنظیمات محیطی وارد نشده است.")
 
-    app = Application.builder().token(BOT_TOKEN).build()
+    init_db()
 
-    app.add_handler(CommandHandler("start", start))
-
-    media_filters = (
-        filters.VOICE
-        | filters.AUDIO
-        | filters.VIDEO
-        | filters.VIDEO_NOTE
-        | filters.ANIMATION
-        | filters.Document.ALL
+    application = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .build()
     )
 
-    app.add_handler(
-        MessageHandler(media_filters, receive_file)
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("help", help_command))
+
+    application.add_handler(
+        CallbackQueryHandler(button_handler)
     )
 
-    app.add_error_handler(error_handler)
+    application.add_handler(
+        MessageHandler(
+            filters.PHOTO | filters.Document.ALL,
+            receipt_handler,
+        )
+    )
 
-    logger.info("Miran Audio Archive started successfully.")
+    logger.info("Miran Audio Archive bot started.")
 
-    app.run_polling()
+    application.run_polling(
+        allowed_updates=Update.ALL_TYPES
+    )
 
 
 if __name__ == "__main__":
     main()
-    
+            
