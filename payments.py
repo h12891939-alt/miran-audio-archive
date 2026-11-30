@@ -6,15 +6,24 @@ from database import (
     approve_order,
     reject_order,
     get_pending_orders,
+    get_subscription_status,
+    reserve_subscription_quota,
+    complete_subscription_reservation,
+    cancel_subscription_reservation,
+    reserve_single_download,
+    complete_single_download,
+    cancel_single_download,
+    get_available_single_downloads,
     SINGLE_PRICE,
     PLANS,
 )
 
 
+# =====================================================
+# ایجاد سفارش
+# =====================================================
+
 def create_subscription_order(user_id: int, plan_key: str):
-    """
-    ایجاد سفارش خرید اشتراک
-    """
     if plan_key not in PLANS:
         raise ValueError("طرح اشتراک نامعتبر است.")
 
@@ -36,9 +45,6 @@ def create_subscription_order(user_id: int, plan_key: str):
 
 
 def create_single_order(user_id: int):
-    """
-    ایجاد سفارش دانلود تکی
-    """
     order_id = create_order(
         user_id=user_id,
         kind="single",
@@ -54,37 +60,37 @@ def create_single_order(user_id: int):
     }
 
 
-def submit_receipt(order_id: int, file_id: str):
-    """
-    ثبت تصویر یا فایل رسید پرداخت
-    """
+# =====================================================
+# رسید پرداخت
+# =====================================================
+
+def submit_receipt(order_id: str, file_id: str):
     order = get_order(order_id)
 
     if not order:
-        raise ValueError("سفارش موردنظر پیدا نشد.")
+        raise ValueError("سفارش پیدا نشد.")
 
     if order["status"] != "pending":
-        raise ValueError("این سفارش دیگر در انتظار پرداخت نیست.")
+        raise ValueError("این سفارش در انتظار پرداخت نیست.")
 
     if not file_id:
         raise ValueError("فایل رسید معتبر نیست.")
 
-    attach_receipt(order_id, file_id)
+    if not attach_receipt(order_id, file_id):
+        raise ValueError("ثبت رسید انجام نشد.")
 
     return True
 
 
-def get_payment_order(order_id: int):
-    """
-    دریافت اطلاعات یک سفارش
-    """
+def get_payment_order(order_id: str):
     return get_order(order_id)
 
 
-def confirm_payment(order_id: int, admin_id: int):
-    """
-    تأیید پرداخت توسط مدیر
-    """
+# =====================================================
+# تأیید و رد پرداخت
+# =====================================================
+
+def confirm_payment(order_id: str, admin_id: int):
     order = get_order(order_id)
 
     if not order:
@@ -93,12 +99,10 @@ def confirm_payment(order_id: int, admin_id: int):
     if order["status"] != "pending":
         raise ValueError("این سفارش قبلاً بررسی شده است.")
 
-    if not order.get("receipt_file_id"):
-        raise ValueError("برای این سفارش هنوز رسیدی ثبت نشده است.")
+    if not order["receipt_file_id"]:
+        raise ValueError("رسید پرداخت ثبت نشده است.")
 
-    result = approve_order(order_id)
-
-    if not result:
+    if not approve_order(order_id):
         raise ValueError("تأیید پرداخت انجام نشد.")
 
     return {
@@ -111,10 +115,7 @@ def confirm_payment(order_id: int, admin_id: int):
     }
 
 
-def decline_payment(order_id: int, admin_id: int):
-    """
-    رد پرداخت توسط مدیر
-    """
+def decline_payment(order_id: str, admin_id: int):
     order = get_order(order_id)
 
     if not order:
@@ -123,9 +124,7 @@ def decline_payment(order_id: int, admin_id: int):
     if order["status"] != "pending":
         raise ValueError("این سفارش قبلاً بررسی شده است.")
 
-    result = reject_order(order_id)
-
-    if not result:
+    if not reject_order(order_id):
         raise ValueError("رد سفارش انجام نشد.")
 
     return {
@@ -137,8 +136,61 @@ def decline_payment(order_id: int, admin_id: int):
 
 
 def list_pending_payments():
-    """
-    دریافت سفارش‌های در انتظار بررسی مدیر
-    """
     return get_pending_orders()
-  
+
+
+# =====================================================
+# وضعیت اشتراک
+# =====================================================
+
+def subscription_status(user_id: int):
+    return get_subscription_status(user_id)
+
+
+# =====================================================
+# سهمیه اشتراک
+# =====================================================
+
+def reserve_download_quota(user_id: int, estimated_bytes: int):
+    return reserve_subscription_quota(
+        user_id,
+        estimated_bytes,
+    )
+
+
+def finish_download_quota(token: str, actual_bytes: int = None):
+    return complete_subscription_reservation(
+        token,
+        actual_bytes,
+    )
+
+
+def cancel_download_quota(token: str):
+    return cancel_subscription_reservation(token)
+
+
+# =====================================================
+# دانلود تکی
+# =====================================================
+
+def reserve_single_order_download(
+    user_id: int,
+    estimated_bytes: int,
+):
+    return reserve_single_download(
+        user_id,
+        estimated_bytes,
+    )
+
+
+def finish_single_order_download(token: str):
+    return complete_single_download(token)
+
+
+def cancel_single_order_download(token: str):
+    return cancel_single_download(token)
+
+
+def available_single_downloads(user_id: int):
+    return get_available_single_downloads(user_id)
+    
