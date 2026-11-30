@@ -3,7 +3,6 @@ import os
 import json
 import shutil
 import subprocess
-import tempfile
 import uuid
 
 from pathlib import Path
@@ -27,14 +26,13 @@ def format_size(size_bytes: int) -> str:
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if size < 1024 or unit == "TB":
             return f"{size:.2f} {unit}"
-
         size /= 1024
 
     return f"{size:.2f} TB"
 
 
 def run_command(command: list, timeout: int = FFMPEG_TIMEOUT):
-    """اجرای امن دستور خارجی."""
+    """اجرای دستور خارجی با محدودیت زمانی."""
 
     try:
         result = subprocess.run(
@@ -53,7 +51,7 @@ def run_command(command: list, timeout: int = FFMPEG_TIMEOUT):
         raise MediaError("FFmpeg یا ابزارهای موردنیاز روی سرور نصب نیستند.")
 
     if result.returncode != 0:
-        error = (result.stderr or "")[-2000:]
+        error = (result.stderr or "")[-1500:]
         raise MediaError(f"پردازش فایل ناموفق بود: {error}")
 
     return result
@@ -86,16 +84,19 @@ def probe_media(filepath: str) -> dict:
     streams = data.get("streams", [])
     fmt = data.get("format", {})
 
-    duration = float(fmt.get("duration") or 0)
+    try:
+        duration = float(fmt.get("duration") or 0)
+    except (TypeError, ValueError):
+        duration = 0
 
     video = next(
         (s for s in streams if s.get("codec_type") == "video"),
-        None
+        None,
     )
 
     audio = next(
         (s for s in streams if s.get("codec_type") == "audio"),
-        None
+        None,
     )
 
     return {
@@ -116,6 +117,11 @@ def convert_audio(input_path: str, output_path: str) -> dict:
     if not source.is_file():
         raise MediaError("فایل صوتی ورودی پیدا نشد.")
 
+    info = probe_media(str(source))
+
+    if not info.get("audio"):
+        raise MediaError("در فایل ورودی صدای قابل پردازش پیدا نشد.")
+
     destination.parent.mkdir(parents=True, exist_ok=True)
 
     temp_output = destination.with_name(
@@ -126,6 +132,7 @@ def convert_audio(input_path: str, output_path: str) -> dict:
         "ffmpeg",
         "-y",
         "-i", str(source),
+        "-map", "0:a:0",
         "-vn",
         "-c:a", "libmp3lame",
         "-b:a", "192k",
@@ -138,7 +145,7 @@ def convert_audio(input_path: str, output_path: str) -> dict:
     try:
         run_command(command)
 
-        if not temp_output.exists() or temp_output.stat().st_size == 0:
+        if not temp_output.is_file() or temp_output.stat().st_size == 0:
             raise MediaError("فایل MP3 ساخته نشد.")
 
         os.replace(temp_output, destination)
@@ -155,7 +162,7 @@ def convert_audio(input_path: str, output_path: str) -> dict:
 
 
 def _is_compatible_mp4(info: dict) -> bool:
-    """بررسی سازگاری فایل با خروجی MP4 موردنظر."""
+    """بررسی سازگاری فایل با خروجی استاندارد MP4."""
 
     video = info.get("video")
     audio = info.get("audio")
@@ -163,13 +170,34 @@ def _is_compatible_mp4(info: dict) -> bool:
     if not video or not audio:
         return False
 
-    fmt = info.get("format", "").split(",")
+    formats = info.get("format", "").split(",")
+
+    # برای جلوگیری از کپی فایل‌هایی با زیرنویس یا
+    # جریان‌های جانبی ناسازگار، فقط دو جریان اصلی پذیرفته می‌شود.
+    streams = info.get("streams", [])
+
+    if len(streams) != 2:
+        return False
 
     return (
-        "mp4" in fmt
+        "mp4" in formats
         and video.get("codec_name") == "h264"
         and audio.get("codec_name") == "aac"
+        and all(
+            stream.get("codec_type") in ("video", "audio")
+            for stream in streams
+        )
     )
+
+
+def _cleanup_passlog(passlog: str):
+    """پاک‌سازی فایل‌های جانبی مربوط به دو مرحله فشرده‌سازی."""
+
+    prefix = Path(passlog)
+
+    for item in prefix.parent.glob(prefix.name + "*"):
+        if item.is_file():
+            item.unlink(missing_ok=True)
 
 
 def compress_video(
@@ -178,8 +206,8 @@ def compress_video(
     max_bytes: int = MAX_OUTPUT_BYTES,
 ) -> dict:
     """
-    فشرده‌سازی ویدئو با محاسبه بیت‌ریت هدف.
-    فایل خروجی به صورت ناگهانی قطع نمی‌شود.
+    تبدیل و فشرده‌سازی ویدئو به MP4 با H.264/AAC.
+    فایل نهایی فقط در صورت تکمیل موفق جایگزین می‌شود.
     """
 
     source = Path(input_path)
@@ -194,53 +222,65 @@ def compress_video(
     destination.parent.mkdir(parents=True, exist_ok=True)
 
     source_size = source.stat().st_size
-
-    # اگر فایل از قبل استاندارد و زیر سقف باشد،
-    # بدون فشرده‌سازی حفظ می‌شود.
     info = probe_media(str(source))
 
-    if (
-        source_size <= max_bytes
-        and _is_compatible_mp4(info)
-        and source.resolve() != destination.resolve()
-    ):
-        shutil.copy2(source, destination)
+    if not info.get("video"):
+        raise MediaError("فایل ورودی دارای تصویر ویدئویی نیست.")
 
-        return {
-            "filepath": str(destination),
-            "size": destination.stat().st_size,
-            "compressed": False,
-            "quality_reduced": False,
-            "format": "mp4",
-        }
+    if source_size <= max_bytes and _is_compatible_mp4(info):
+        if source.resolve() == destination.resolve():
+            return {
+                "filepath": str(destination),
+                "size": source_size,
+                "compressed": False,
+                "quality_reduced": False,
+                "format": "mp4",
+            }
+
+        temp_copy = destination.with_name(
+            f"{destination.stem}_{uuid.uuid4().hex}.tmp.mp4"
+        )
+
+        try:
+            shutil.copy2(source, temp_copy)
+
+            if temp_copy.stat().st_size > max_bytes:
+                raise MediaError("حجم فایل از سقف مجاز بیشتر است.")
+
+            os.replace(temp_copy, destination)
+
+            return {
+                "filepath": str(destination),
+                "size": destination.stat().st_size,
+                "compressed": False,
+                "quality_reduced": False,
+                "format": "mp4",
+            }
+
+        finally:
+            temp_copy.unlink(missing_ok=True)
 
     duration = info["duration"]
 
     if duration <= 0:
         raise MediaError("مدت زمان ویدئو قابل تشخیص نیست.")
 
-    if not info.get("video"):
-        raise MediaError("فایل ورودی دارای تصویر ویدئویی نیست.")
-
-    # فضای امن برای جلوگیری از عبور از سقف حجم
-    usable_bytes = int(max_bytes * 0.94)
-
+    # فضای احتیاطی برای سربار کانتینر MP4
+    usable_bytes = int(max_bytes * 0.90)
     total_bitrate = int((usable_bytes * 8) / duration)
 
-    # صدای AAC با کیفیت مناسب
-    audio_bitrate = 128000
+    has_audio = bool(info.get("audio"))
+    audio_bitrate = 128000 if has_audio else 0
 
     video_bitrate = total_bitrate - audio_bitrate
 
-    # حداقل بیت‌ریت برای جلوگیری از تخریب شدید کیفیت
     if video_bitrate < 250000:
         raise MediaError(
             "برای حفظ کیفیت قابل قبول، حجم این ویدئو "
             "با محدودیت فعلی قابل کاهش نیست."
         )
 
-    # تلاش‌های مرحله‌ای با کاهش کنترل‌شده بیت‌ریت
-    attempts = [1.0, 0.88, 0.76, 0.65]
+    attempts = [1.0, 0.90, 0.80, 0.70, 0.60]
 
     temp_output = destination.with_name(
         f"{destination.stem}_{uuid.uuid4().hex}.tmp.mp4"
@@ -250,8 +290,6 @@ def compress_video(
         destination.parent / f"ffmpeg_pass_{uuid.uuid4().hex}"
     )
 
-    final_error = None
-
     try:
         for factor in attempts:
             current_video_bitrate = int(video_bitrate * factor)
@@ -259,9 +297,6 @@ def compress_video(
             if current_video_bitrate < 250000:
                 break
 
-            current_audio_bitrate = audio_bitrate
-
-            # پاس اول: تحلیل ویدئو
             first_pass = [
                 "ffmpeg",
                 "-y",
@@ -278,13 +313,11 @@ def compress_video(
                 os.devnull,
             ]
 
-            # پاس دوم: ساخت فایل نهایی
             second_pass = [
                 "ffmpeg",
                 "-y",
                 "-i", str(source),
                 "-map", "0:v:0",
-                "-map", "0:a:0?",
                 "-c:v", "libx264",
                 "-preset", "medium",
                 "-b:v", str(current_video_bitrate),
@@ -293,23 +326,34 @@ def compress_video(
                 "-pix_fmt", "yuv420p",
                 "-pass", "2",
                 "-passlogfile", passlog,
-                "-c:a", "aac",
-                "-b:a", str(current_audio_bitrate),
+            ]
+
+            if has_audio:
+                second_pass.extend([
+                    "-map", "0:a:0?",
+                    "-c:a", "aac",
+                    "-b:a", str(audio_bitrate),
+                ])
+            else:
+                second_pass.extend(["-an"])
+
+            second_pass.extend([
                 "-movflags", "+faststart",
                 "-sn",
                 "-dn",
                 "-map_metadata", "-1",
                 "-f", "mp4",
                 str(temp_output),
-            ]
+            ])
 
             temp_output.unlink(missing_ok=True)
+            _cleanup_passlog(passlog)
 
             try:
                 run_command(first_pass)
                 run_command(second_pass)
 
-                if not temp_output.exists():
+                if not temp_output.is_file():
                     raise MediaError("فایل خروجی ساخته نشد.")
 
                 actual_size = temp_output.stat().st_size
@@ -326,14 +370,9 @@ def compress_video(
                         "video_bitrate": current_video_bitrate,
                     }
 
-            except MediaError as error:
-                final_error = error
-
             finally:
                 temp_output.unlink(missing_ok=True)
-
-        if final_error:
-            raise final_error
+                _cleanup_passlog(passlog)
 
         raise MediaError(
             "حجم خروجی با کیفیت قابل قبول به سقف مجاز نرسید. "
@@ -341,9 +380,8 @@ def compress_video(
         )
 
     finally:
-        # حذف فایل‌های موقت مربوط به دو مرحله فشرده‌سازی
-        for suffix in ("-0.log", "-0.log.mbtree"):
-            Path(passlog + suffix).unlink(missing_ok=True)
+        temp_output.unlink(missing_ok=True)
+        _cleanup_passlog(passlog)
 
 
 def convert_video(
@@ -358,4 +396,4 @@ def convert_video(
         output_path=output_path,
         max_bytes=max_bytes,
             )
-    
+            
