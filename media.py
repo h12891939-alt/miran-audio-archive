@@ -19,8 +19,6 @@ class MediaError(Exception):
 
 
 def format_size(size_bytes: int) -> str:
-    """تبدیل حجم فایل به نمایش خوانا."""
-
     size = float(size_bytes)
 
     for unit in ("B", "KB", "MB", "GB", "TB"):
@@ -108,8 +106,12 @@ def probe_media(filepath: str) -> dict:
     }
 
 
-def convert_audio(input_path: str, output_path: str) -> dict:
-    """تبدیل فایل صوتی به MP3."""
+def convert_audio(
+    input_path: str,
+    output_path: str,
+    max_bytes: int = MAX_OUTPUT_BYTES,
+) -> dict:
+    """تبدیل فایل صوتی به MP3 با رعایت سقف حجم."""
 
     source = Path(input_path)
     destination = Path(output_path)
@@ -117,10 +119,18 @@ def convert_audio(input_path: str, output_path: str) -> dict:
     if not source.is_file():
         raise MediaError("فایل صوتی ورودی پیدا نشد.")
 
+    if max_bytes <= 0:
+        raise MediaError("محدودیت حجم خروجی معتبر نیست.")
+
     info = probe_media(str(source))
 
     if not info.get("audio"):
         raise MediaError("در فایل ورودی صدای قابل پردازش پیدا نشد.")
+
+    duration = info.get("duration", 0)
+
+    if duration <= 0:
+        raise MediaError("مدت زمان فایل صوتی قابل تشخیص نیست.")
 
     destination.parent.mkdir(parents=True, exist_ok=True)
 
@@ -128,37 +138,67 @@ def convert_audio(input_path: str, output_path: str) -> dict:
         f"{destination.stem}_{uuid.uuid4().hex}.tmp.mp3"
     )
 
-    command = [
-        "ffmpeg",
-        "-y",
-        "-i", str(source),
-        "-map", "0:a:0",
-        "-vn",
-        "-c:a", "libmp3lame",
-        "-b:a", "192k",
-        "-ar", "44100",
-        "-ac", "2",
-        "-map_metadata", "-1",
-        str(temp_output),
+    # فضای احتیاطی برای سربار فایل MP3
+    usable_bytes = int(max_bytes * 0.90)
+    target_bitrate = int((usable_bytes * 8) / duration)
+
+    # بیت‌ریت‌های مجاز؛ از کیفیت بالاتر به پایین‌تر
+    bitrates = [192, 160, 128, 96, 64]
+
+    selected_bitrates = [
+        bitrate
+        for bitrate in bitrates
+        if bitrate * 1000 <= target_bitrate
     ]
 
+    if not selected_bitrates:
+        raise MediaError(
+            "مدت زمان فایل برای محدودیت حجم فعلی زیاد است. "
+            "لطفاً فایل کوتاه‌تری ارسال کنید."
+        )
+
     try:
-        run_command(command)
+        for bitrate in selected_bitrates:
+            temp_output.unlink(missing_ok=True)
 
-        if not temp_output.is_file() or temp_output.stat().st_size == 0:
-            raise MediaError("فایل MP3 ساخته نشد.")
+            command = [
+                "ffmpeg",
+                "-y",
+                "-i", str(source),
+                "-map", "0:a:0",
+                "-vn",
+                "-c:a", "libmp3lame",
+                "-b:a", f"{bitrate}k",
+                "-ar", "44100",
+                "-ac", "2",
+                "-map_metadata", "-1",
+                str(temp_output),
+            ]
 
-        os.replace(temp_output, destination)
+            run_command(command)
 
-        return {
-            "filepath": str(destination),
-            "size": destination.stat().st_size,
-            "format": "mp3",
-        }
+            if not temp_output.is_file():
+                raise MediaError("فایل MP3 ساخته نشد.")
 
-    except Exception:
+            actual_size = temp_output.stat().st_size
+
+            if 0 < actual_size <= max_bytes:
+                os.replace(temp_output, destination)
+
+                return {
+                    "filepath": str(destination),
+                    "size": destination.stat().st_size,
+                    "format": "mp3",
+                    "bitrate": bitrate,
+                }
+
+        raise MediaError(
+            "حجم فایل صوتی با بیت‌ریت قابل قبول "
+            "به محدودیت مجاز نرسید."
+        )
+
+    finally:
         temp_output.unlink(missing_ok=True)
-        raise
 
 
 def _is_compatible_mp4(info: dict) -> bool:
@@ -171,9 +211,6 @@ def _is_compatible_mp4(info: dict) -> bool:
         return False
 
     formats = info.get("format", "").split(",")
-
-    # برای جلوگیری از کپی فایل‌هایی با زیرنویس یا
-    # جریان‌های جانبی ناسازگار، فقط دو جریان اصلی پذیرفته می‌شود.
     streams = info.get("streams", [])
 
     if len(streams) != 2:
@@ -205,10 +242,7 @@ def compress_video(
     output_path: str,
     max_bytes: int = MAX_OUTPUT_BYTES,
 ) -> dict:
-    """
-    تبدیل و فشرده‌سازی ویدئو به MP4 با H.264/AAC.
-    فایل نهایی فقط در صورت تکمیل موفق جایگزین می‌شود.
-    """
+    """تبدیل و فشرده‌سازی ویدئو به MP4 با H.264/AAC."""
 
     source = Path(input_path)
     destination = Path(output_path)
@@ -265,13 +299,12 @@ def compress_video(
     if duration <= 0:
         raise MediaError("مدت زمان ویدئو قابل تشخیص نیست.")
 
-    # فضای احتیاطی برای سربار کانتینر MP4
+    # فضای احتیاطی برای سربار MP4
     usable_bytes = int(max_bytes * 0.90)
     total_bitrate = int((usable_bytes * 8) / duration)
 
     has_audio = bool(info.get("audio"))
     audio_bitrate = 128000 if has_audio else 0
-
     video_bitrate = total_bitrate - audio_bitrate
 
     if video_bitrate < 250000:
@@ -358,7 +391,16 @@ def compress_video(
 
                 actual_size = temp_output.stat().st_size
 
-                if actual_size > 0 and actual_size <= max_bytes:
+                if 0 < actual_size <= max_bytes:
+                    # کنترل ساختار فایل خروجی پیش از نهایی‌سازی
+                    output_info = probe_media(str(temp_output))
+
+                    if not output_info.get("video"):
+                        raise MediaError("ویدئوی خروجی معتبر نیست.")
+
+                    if has_audio and not output_info.get("audio"):
+                        raise MediaError("صدای فایل خروجی حفظ نشده است.")
+
                     os.replace(temp_output, destination)
 
                     return {
@@ -395,5 +437,4 @@ def convert_video(
         input_path=input_path,
         output_path=output_path,
         max_bytes=max_bytes,
-            )
-            
+    )
