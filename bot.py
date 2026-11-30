@@ -1,8 +1,8 @@
 
 import os
-import logging
 import asyncio
-import subprocess
+import logging
+import mimetypes
 from pathlib import Path
 from uuid import uuid4
 
@@ -15,12 +15,11 @@ from telegram.ext import (
     filters,
 )
 
-# -----------------------------
-# تنظیمات
-# -----------------------------
+# -------------------------
+# Settings
+# -------------------------
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-OWNER_ID = os.getenv("OWNER_ID")
 
 SAVE_DIR = Path(os.getenv("SAVE_DIR", "audio_files"))
 SAVE_DIR.mkdir(parents=True, exist_ok=True)
@@ -32,41 +31,135 @@ logging.basicConfig(
 
 logger = logging.getLogger(__name__)
 
+AUDIO_EXTENSIONS = {
+    ".mp3", ".m4a", ".aac", ".wav", ".ogg", ".oga",
+    ".opus", ".flac", ".wma", ".aiff", ".aif",
+    ".amr", ".3gp", ".weba", ".mpga", ".mid", ".midi"
+}
 
-# -----------------------------
-# شروع ربات
-# -----------------------------
+VIDEO_EXTENSIONS = {
+    ".mp4", ".mov", ".mkv", ".avi", ".webm",
+    ".m4v", ".3gp", ".mpeg", ".mpg", ".ts",
+    ".wmv", ".flv", ".ogv"
+}
+
+
+# -------------------------
+# Start command
+# -------------------------
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "سلام! 🎧\n\n"
-        "به آرشیو صوتی میران خوش آمدید.\n\n"
-        "فایل صوتی، ویس یا ویدیو مسیج خود را ارسال کنید "
-        "تا ذخیره و برایتان ارسال شود.\n\n"
-        "برای دریافت نسخه MP3، ابتدا دستور /mp3 را بفرستید "
-        "و سپس فایل موردنظر را ارسال کنید."
+        "سلام! به آرشیو صوتی و تصویری میران خوش آمدید. 🎧\n\n"
+        "فایل صوتی یا ویدیویی خود را با هر فرمت ارسال کنید.\n\n"
+        "فایل صوتی به MP3 و فایل ویدیویی به MP4 تبدیل می‌شود "
+        "و به صورت فایل قابل دانلود برایتان ارسال خواهد شد.\n\n"
+        "دیگر نیازی به دستور جداگانه نیست."
     )
 
 
-# -----------------------------
-# راهنمای تبدیل MP3
-# -----------------------------
+# -------------------------
+# Identify incoming media
+# -------------------------
 
-async def mp3_command(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-    context.user_data["convert_mp3"] = True
+def identify_media(message):
+    if message.voice:
+        return message.voice, "audio", "voice.ogg"
 
-    await update.message.reply_text(
-        "حالت تبدیل MP3 فعال شد. 🎵\n"
-        "حالا فایل صوتی یا ویدیوی موردنظرت را ارسال کن."
+    if message.audio:
+        return (
+            message.audio,
+            "audio",
+            message.audio.file_name or "audio"
+        )
+
+    if message.video:
+        return (
+            message.video,
+            "video",
+            message.video.file_name or "video.mp4"
+        )
+
+    if message.video_note:
+        return message.video_note, "video", "video_note.mp4"
+
+    if message.animation:
+        return message.animation, "video", "animation.mp4"
+
+    if message.document:
+        media = message.document
+        filename = media.file_name or "file"
+        extension = Path(filename).suffix.lower()
+        mime = (media.mime_type or "").lower()
+
+        if mime.startswith("audio/") or extension in AUDIO_EXTENSIONS:
+            return media, "audio", filename
+
+        if mime.startswith("video/") or extension in VIDEO_EXTENSIONS:
+            return media, "video", filename
+
+    return None, None, None
+
+
+# -------------------------
+# Convert using FFmpeg
+# -------------------------
+
+async def convert_file(input_path, output_path, media_type):
+
+    if media_type == "audio":
+        command = [
+            "ffmpeg",
+            "-y",
+            "-i", str(input_path),
+            "-vn",
+            "-map", "0:a:0",
+            "-c:a", "libmp3lame",
+            "-b:a", "192k",
+            "-id3v2_version", "3",
+            str(output_path),
+        ]
+
+    else:
+        command = [
+            "ffmpeg",
+            "-y",
+            "-i", str(input_path),
+            "-map", "0:v:0",
+            "-map", "0:a?",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "23",
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac",
+            "-b:a", "128k",
+            "-movflags", "+faststart",
+            "-sn",
+            str(output_path),
+        ]
+
+    process = await asyncio.create_subprocess_exec(
+        *command,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
     )
 
+    _, stderr = await process.communicate()
 
-# -----------------------------
-# دریافت و ذخیره فایل
-# -----------------------------
+    if process.returncode != 0:
+        logger.error(
+            "FFmpeg conversion error: %s",
+            stderr.decode(errors="replace")[-4000:]
+        )
+        raise RuntimeError("File conversion failed")
+
+    if not output_path.exists() or output_path.stat().st_size == 0:
+        raise RuntimeError("Output file was not created")
+
+
+# -------------------------
+# Receive and convert files
+# -------------------------
 
 async def receive_file(
     update: Update,
@@ -74,166 +167,127 @@ async def receive_file(
 ):
     message = update.message
 
-    if message is None:
+    if not message:
         return
 
-    media = None
-    original_name = None
+    media, media_type, original_name = identify_media(message)
 
-    if message.voice:
-        media = message.voice
-        original_name = "voice.ogg"
-
-    elif message.audio:
-        media = message.audio
-        original_name = message.audio.file_name or "audio"
-
-    elif message.document:
-        media = message.document
-        original_name = message.document.file_name or "document"
-
-        mime = media.mime_type or ""
-
-        if not mime.startswith("audio/") and not mime.startswith("video/"):
-            await message.reply_text(
-                "لطفاً فقط فایل صوتی یا ویدیویی ارسال کن."
-            )
-            return
-
-    elif message.video_note:
-        media = message.video_note
-        original_name = "video_note.mp4"
-
-    else:
+    if not media:
+        await message.reply_text(
+            "لطفاً یک فایل صوتی یا ویدیویی ارسال کن."
+        )
         return
 
-    convert_mp3 = context.user_data.pop("convert_mp3", False)
+    file_id = uuid4().hex
 
-    extension = Path(original_name).suffix or ".dat"
-    safe_name = f"{uuid4().hex}{extension}"
+    original_extension = Path(original_name).suffix.lower() or ".dat"
 
-    file_path = SAVE_DIR / safe_name
+    input_path = SAVE_DIR / f"{file_id}_original{original_extension}"
 
-    status = await message.reply_text("در حال دریافت و ذخیره فایل... ⏳")
+    output_extension = ".mp3" if media_type == "audio" else ".mp4"
+    output_path = SAVE_DIR / f"{file_id}{output_extension}"
+
+    status = await message.reply_text(
+        "فایل دریافت شد. در حال دانلود و تبدیل... ⏳"
+    )
 
     try:
         telegram_file = await context.bot.get_file(media.file_id)
-        await telegram_file.download_to_drive(custom_path=str(file_path))
 
-        await status.edit_text("فایل با موفقیت ذخیره شد. ✅")
-
-        # ارسال فایل اصلی
-        await message.reply_document(
-            document=str(file_path),
-            filename=original_name,
-            caption="فایل شما با موفقیت دریافت و ذخیره شد. 🎧"
+        await telegram_file.download_to_drive(
+            custom_path=str(input_path)
         )
-
-        # تبدیل اختیاری به MP3
-        if convert_mp3:
-            await status.edit_text("در حال تبدیل فایل به MP3... 🎵")
-
-            mp3_path = file_path.with_suffix(".mp3")
-
-            process = await asyncio.create_subprocess_exec(
-                "ffmpeg",
-                "-y",
-                "-i", str(file_path),
-                "-vn",
-                "-codec:a", "libmp3lame",
-                "-q:a", "2",
-                str(mp3_path),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-
-            _, stderr = await process.communicate()
-
-            if process.returncode != 0:
-                logger.error(
-                    "FFmpeg error: %s",
-                    stderr.decode(errors="replace")
-                )
-
-                await message.reply_text(
-                    "تبدیل به MP3 انجام نشد. "
-                    "ممکن است فرمت فایل پشتیبانی نشود."
-                )
-
-            else:
-                await message.reply_audio(
-                    audio=str(mp3_path),
-                    title="Miran Audio Archive"
-                )
-
-                await message.reply_document(
-                    document=str(mp3_path),
-                    filename=mp3_path.name,
-                    caption="نسخه MP3 فایل شما آماده است. ✅"
-                )
-
-                await status.edit_text(
-                    "فایل ذخیره و نسخه MP3 نیز آماده شد. ✅"
-                )
-
-        else:
-            await status.edit_text(
-                "عملیات با موفقیت انجام شد. ✅"
-            )
-
-    except Exception:
-        logger.exception("Error while processing incoming file")
 
         await status.edit_text(
-            "هنگام دریافت یا پردازش فایل مشکلی پیش آمد. "
-            "لطفاً دوباره تلاش کن."
+            "دانلود انجام شد. در حال تبدیل فایل... ⚙️"
+        )
+
+        await convert_file(
+            input_path,
+            output_path,
+            media_type
+        )
+
+        await status.edit_text(
+            "تبدیل با موفقیت انجام شد. در حال ارسال فایل... 📤"
+        )
+
+        if media_type == "audio":
+            output_name = Path(original_name).stem + ".mp3"
+            caption = (
+                "فایل صوتی شما آماده دانلود است. 🎵\n"
+                "فرمت: MP3"
+            )
+        else:
+            output_name = Path(original_name).stem + ".mp4"
+            caption = (
+                "فایل ویدیویی شما آماده دانلود است. 🎬\n"
+                "فرمت: MP4"
+            )
+
+        # Send as DOCUMENT, not as audio/video player
+        with open(output_path, "rb") as output_file:
+            await message.reply_document(
+                document=output_file,
+                filename=output_name,
+                caption=caption
+            )
+
+        await status.edit_text(
+            "فایل با موفقیت تبدیل و ارسال شد. ✅\n"
+            "می‌توانی آن را دانلود و در گوشی ذخیره کنی."
+        )
+
+    except Exception:
+        logger.exception("Error processing file")
+
+        await status.edit_text(
+            "متأسفانه در دانلود یا تبدیل فایل مشکلی پیش آمد. ❌\n"
+            "لطفاً فایل دیگری امتحان کن."
         )
 
 
-# -----------------------------
-# مدیریت خطاها
-# -----------------------------
+# -------------------------
+# Error handler
+# -------------------------
 
-async def error_handler(
-    update: object,
-    context: ContextTypes.DEFAULT_TYPE
-):
+async def error_handler(update, context):
     logger.error(
-        "An error occurred:",
+        "Bot error:",
         exc_info=context.error
     )
 
 
-# -----------------------------
-# اجرای اصلی ربات
-# -----------------------------
+# -------------------------
+# Main
+# -------------------------
 
 def main():
+
     if not BOT_TOKEN:
-        raise RuntimeError(
-            "BOT_TOKEN is not configured in environment variables."
-        )
+        raise RuntimeError("BOT_TOKEN is missing")
 
     app = Application.builder().token(BOT_TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("mp3", mp3_command))
+
+    media_filters = (
+        filters.VOICE
+        | filters.AUDIO
+        | filters.VIDEO
+        | filters.VIDEO_NOTE
+        | filters.ANIMATION
+        | filters.Document.ALL
+    )
 
     app.add_handler(
-        MessageHandler(
-            filters.VOICE
-            | filters.AUDIO
-            | filters.Document.ALL
-            | filters.VIDEO_NOTE,
-            receive_file
-        )
+        MessageHandler(media_filters, receive_file)
     )
 
     app.add_error_handler(error_handler)
 
-    logger.info("Miran Audio Archive is starting...")
+    logger.info("Miran Audio Archive started successfully.")
 
-    # اجرای صحیح و مستقیم؛ بدون asyncio.run
     app.run_polling()
 
 
