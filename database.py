@@ -899,7 +899,7 @@ def get_subscription_status(user_id):
 
 def reserve_subscription_quota(user_id, amount):
     """
-    پیش از شروع دانلود، سهمیه را رزرو می‌کند.
+#    پیش از شروع دانلود، سهمیه را رزرو می‌کند.
     در صورت نبود سهمیه کافی، None برمی‌گرداند.
     """
 
